@@ -49,6 +49,7 @@ jobs:
         env:
           SYNC_UPSTREAM: ${{ github.event_name == 'schedule' || inputs.sync_upstream }}
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git fetch origin refs/heads/custom/local-category-filter
           if [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]; then
             echo "Branch advanced since this run was queued. Skipping stale revision."
