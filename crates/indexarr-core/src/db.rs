@@ -93,6 +93,58 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await?;
 
+    // Sync deltas previously stored JSON `null` (`'null'::jsonb`) in `trackers`,
+    // which causes `jsonb_array_length(trackers)` to fail with "cannot get array
+    // length of a scalar". Normalize those rows to SQL NULL.
+    let normalized_trackers = sqlx::query(
+        "UPDATE torrents SET trackers = NULL \
+         WHERE trackers IS NOT NULL AND jsonb_typeof(trackers) != 'array'",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if normalized_trackers > 0 {
+        tracing::info!(
+            rows = normalized_trackers,
+            "normalized non-array jsonb trackers to NULL"
+        );
+    }
+
+    // Mark historical peerless BEP 51 samples as `no_peers` so the resolver
+    // stops churning on dead swarms and can drain the active queue.
+    let marked_dead = sqlx::query(
+        "UPDATE torrents t \
+         SET no_peers = TRUE, retry_after = NULL \
+         WHERE t.resolved_at IS NULL \
+           AND t.no_peers IS NOT TRUE \
+           AND t.source = 'bep51' \
+           AND EXISTS ( \
+               SELECT 1 FROM resolver_attempt_events e \
+               WHERE e.info_hash = t.info_hash \
+                 AND NOT e.success \
+                 AND e.candidate_peers = 0 \
+           )",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if marked_dead > 0 {
+        tracing::info!(
+            rows = marked_dead,
+            "marked peerless unresolved bep51 hashes as no_peers"
+        );
+    }
+
+    sqlx::raw_sql(
+        "DROP INDEX IF EXISTS idx_torrents_claim_general; \
+         DROP INDEX IF EXISTS idx_torrents_peer_refresh; \
+         DROP INDEX IF EXISTS idx_torrents_sync_export; \
+         DROP INDEX IF EXISTS idx_torrents_unresolved; \
+         DROP INDEX IF EXISTS idx_torrents_unannounced;",
+    )
+    .execute(pool)
+    .await?;
+
     // Backfill any rows missing search_vector
     let result = sqlx::raw_sql(BACKFILL_SEARCH_VECTOR_SQL)
         .execute(pool)
@@ -145,19 +197,23 @@ CREATE TABLE IF NOT EXISTS torrents (
 
 CREATE INDEX IF NOT EXISTS idx_torrents_discovered ON torrents (discovered_at);
 CREATE INDEX IF NOT EXISTS idx_torrents_resolved ON torrents (resolved_at);
-CREATE INDEX IF NOT EXISTS idx_torrents_unresolved ON torrents (resolved_at) WHERE resolved_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_torrents_source ON torrents (source);
 CREATE INDEX IF NOT EXISTS idx_torrents_search ON torrents USING gin (search_vector);
-CREATE INDEX IF NOT EXISTS idx_torrents_unannounced ON torrents (announced_at) WHERE announced_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_torrents_sync_sequence ON torrents (sync_sequence);
 CREATE INDEX IF NOT EXISTS idx_torrents_seed_count ON torrents (seed_count DESC) WHERE seed_count > 0;
 CREATE INDEX IF NOT EXISTS idx_torrents_peer_count ON torrents (peer_count DESC) WHERE peer_count > 0;
 CREATE INDEX IF NOT EXISTS idx_torrents_size ON torrents (size) WHERE size IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_torrents_sync_export ON torrents (resolved_at, sync_sequence) WHERE resolved_at IS NOT NULL AND sync_sequence IS NULL;
 CREATE INDEX IF NOT EXISTS idx_torrents_private ON torrents (private) WHERE private IS TRUE;
 CREATE INDEX IF NOT EXISTS idx_torrents_no_peers ON torrents (no_peers) WHERE no_peers IS TRUE;
+CREATE INDEX IF NOT EXISTS idx_torrents_claim_new_bep51 ON torrents (observations DESC, discovered_at DESC) WHERE resolved_at IS NULL AND no_peers IS NOT TRUE AND source = 'bep51' AND resolve_attempts = 0;
+CREATE INDEX IF NOT EXISTS idx_torrents_claim_active ON torrents (resolve_attempts ASC, observations DESC, discovered_at DESC) WHERE resolved_at IS NULL AND no_peers IS NOT TRUE;
+CREATE INDEX IF NOT EXISTS idx_torrents_claim_retry_lane ON torrents ((CASE WHEN source = 'announce' THEN 0 ELSE 1 END) ASC, resolve_attempts ASC, observations DESC, discovered_at DESC) WHERE resolved_at IS NULL AND no_peers IS NOT TRUE AND source != 'upload' AND (source != 'bep51' OR resolve_attempts > 0);
+CREATE INDEX IF NOT EXISTS idx_torrents_announced_at ON torrents (announced_at DESC) WHERE announced_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_torrents_announcer_candidates ON torrents (announced_at ASC NULLS FIRST) WHERE name IS NOT NULL AND no_peers IS NOT TRUE;
+CREATE INDEX IF NOT EXISTS idx_torrents_sync_export_ready ON torrents (resolved_at ASC) WHERE resolved_at IS NOT NULL AND seed_count >= 1 AND sync_sequence IS NULL AND name IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_torrents_peer_refresh_queue ON torrents ((CASE WHEN trackers IS NULL OR jsonb_typeof(trackers) != 'array' OR jsonb_array_length(trackers) = 0 THEN 0 ELSE 1 END) ASC, scraped_at ASC NULLS FIRST, announced_at ASC NULLS FIRST) WHERE resolved_at IS NOT NULL AND no_peers IS NOT TRUE;
 
--- Resolver attempt telemetry. Retained for seven days by the resolver worker.
+-- Resolver attempt telemetry. Retained for 24 hours by the resolver worker.
 CREATE TABLE IF NOT EXISTS resolver_attempt_events (
     id              BIGSERIAL PRIMARY KEY,
     info_hash       VARCHAR(40) NOT NULL REFERENCES torrents(info_hash) ON DELETE CASCADE,

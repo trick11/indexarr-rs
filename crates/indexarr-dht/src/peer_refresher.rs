@@ -32,10 +32,11 @@ pub async fn run_peer_refresher(
 
         let batch: Vec<String> = sqlx::query(
             "SELECT info_hash FROM torrents \
-             WHERE resolved_at IS NOT NULL \
+             WHERE resolved_at IS NOT NULL AND no_peers IS NOT TRUE \
              ORDER BY \
-               CASE WHEN trackers IS NULL OR jsonb_array_length(trackers) = 0 THEN 0 ELSE 1 END ASC, \
-               COALESCE(announced_at, '1970-01-01'::timestamptz) ASC \
+               CASE WHEN trackers IS NULL OR jsonb_typeof(trackers) != 'array' OR jsonb_array_length(trackers) = 0 THEN 0 ELSE 1 END ASC, \
+               scraped_at ASC NULLS FIRST, \
+               announced_at ASC NULLS FIRST \
              LIMIT $1",
         )
         .bind(batch_size as i64)
@@ -53,6 +54,11 @@ pub async fn run_peer_refresher(
 
         tracing::debug!(count = batch.len(), "peer refresher: querying DHT");
         let discovered = engine.discover_peers(&batch).await;
+
+        let _ = sqlx::query("UPDATE torrents SET scraped_at = NOW() WHERE info_hash = ANY($1)")
+            .bind(&batch)
+            .execute(&pool)
+            .await;
 
         let mut updated = 0usize;
         for entry in discovered.iter() {

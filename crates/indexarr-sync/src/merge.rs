@@ -24,6 +24,27 @@ const MAX_COMMENTS_PER_TORRENT: usize = 500;
 #[allow(dead_code)]
 const MAX_VOTES_PER_TORRENT: usize = 5000;
 
+/// Lowercased names that say nothing about the torrent. The empty string
+/// covers blank names, because names are trimmed before comparing.
+pub(crate) const PLACEHOLDER_NAMES: &[&str] = &["", "invalid magnet", "magnet"];
+
+/// Lowercased prefixes of names that are pieces of a magnet URI, not titles.
+pub(crate) const MAGNET_FRAGMENT_PREFIXES: &[&str] = &["magnet:?", "&tr=", "&dn="];
+
+/// True when a torrent name is missing, a placeholder or part of a magnet URI.
+///
+/// `DeltaExporter::export_delta` applies the same rule in SQL.
+pub(crate) fn is_placeholder_name(name: Option<&str>) -> bool {
+    let Some(name) = name else {
+        return true;
+    };
+    let name = name.trim().to_lowercase();
+    PLACEHOLDER_NAMES.contains(&name.as_str())
+        || MAGNET_FRAGMENT_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
 /// Merge a delta file into the local database.
 pub async fn merge_delta(
     pool: &PgPool,
@@ -143,6 +164,11 @@ async fn merge_record(
         return Ok(MergeAction::SignatureFailed);
     }
 
+    // Placeholder names would otherwise be stored as resolved and never fetched
+    if is_placeholder_name(name) {
+        return Ok(MergeAction::Skipped);
+    }
+
     // Check if torrent exists
     let existing: Option<(Option<DateTime<Utc>>,)> =
         sqlx::query_as("SELECT resolved_at FROM torrents WHERE info_hash = $1")
@@ -187,7 +213,7 @@ async fn insert_torrent(
         .and_then(|v| v.as_i64())
         .unwrap_or(0) as i32;
     let nfo = record.get("nfo").and_then(|v| v.as_str());
-    let trackers = record.get("trackers");
+    let trackers = normalize_trackers(record.get("trackers"));
     let epoch = meta.get("epoch").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
     let contributor_id = meta.get("contributor_id").and_then(|v| v.as_str());
 
@@ -380,4 +406,57 @@ async fn fill_gaps(
     }
 
     Ok(())
+}
+
+fn normalize_trackers(value: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
+    value.filter(|v| v.is_array())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_placeholder_name, normalize_trackers};
+
+    #[test]
+    fn rejects_missing_and_placeholder_names() {
+        for name in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("Invalid Magnet"),
+            Some("  invalid magnet "),
+            Some("Magnet"),
+            Some("&tr="),
+            Some("&tr=udp://tracker.example:1337/announce"),
+            Some("&dn=Some.Title"),
+            Some("magnet:?xt=urn:btih:0f1d98fb1ea2edd1365bdf102fb67069cf3233d9"),
+        ] {
+            assert!(is_placeholder_name(name), "{name:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn normalizes_non_array_trackers_to_none() {
+        let null_val = serde_json::Value::Null;
+        let str_val = serde_json::json!("udp://tracker.example:1337/announce");
+        let arr_val = serde_json::json!(["udp://tracker.example:1337/announce"]);
+        let empty_arr = serde_json::json!([]);
+
+        assert!(normalize_trackers(None).is_none());
+        assert!(normalize_trackers(Some(&null_val)).is_none());
+        assert!(normalize_trackers(Some(&str_val)).is_none());
+        assert_eq!(normalize_trackers(Some(&arr_val)), Some(&arr_val));
+        assert_eq!(normalize_trackers(Some(&empty_arr)), Some(&empty_arr));
+    }
+
+    #[test]
+    fn keeps_real_titles() {
+        for name in [
+            "The.Voice.S17E17.WEB.x264-TRUMP",
+            "Magnet.Man.2024.1080p.WEB",
+            "Invalid Magnet Theory (2019)",
+            "S01",
+        ] {
+            assert!(!is_placeholder_name(Some(name)), "{name:?} should be kept");
+        }
+    }
 }

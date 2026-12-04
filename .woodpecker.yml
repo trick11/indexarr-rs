@@ -205,25 +205,19 @@ steps:
         branch: main
     depends_on: [promote-dev]
 
-  - name: komodo-deploy
+  - name: comment-github-issues
     image: alpine:3.23
     environment:
-      GIT_AUTH_TOKEN:
-        from_secret: git_auth_token
-      KOMODO_API_KEY:
-        from_secret: komodo_api_key
-      KOMODO_API_SECRET:
-        from_secret: komodo_api_secret
-      KOMODO_URL: http://100.92.54.45:3011
+      GH_TOKEN:
+        from_secret: gh_release_token
     commands:
-      - apk add --no-cache bash git curl python3 >/dev/null
-      - 'curl -sSf -H "Authorization: token $GIT_AUTH_TOKEN" -o /tmp/komodo-deploy.sh https://repo.indexarr.net/indexarr/ops/raw/branch/main/scripts/komodo-deploy.sh'
-      - chmod +x /tmp/komodo-deploy.sh
-      - STACK_NAME=prod-indexarr STACK_DIR=prod/indexarr IMAGE_NAME=repo.indexarr.net/indexarr/indexarr-rs IMAGE_TAG=$CI_COMMIT_SHA bash /tmp/komodo-deploy.sh
+      - apk add --no-cache curl jq
+      - ci/tasks/comment-github-issues
     when:
-      - event: manual
+      - event: push
         branch: main
-    depends_on: [promote-dev]
+    depends_on: [mirror-github-main]
+
 
   # Tagged releases build per-architecture immutable candidates.
   - name: build-release-amd64
