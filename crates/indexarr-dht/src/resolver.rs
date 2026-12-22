@@ -1274,10 +1274,10 @@ fn file_extension(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BadPeerCache, FileEntry, MAX_PEERS_PER_HASH, ProcessOutcome, ResolvedMeta, claim_batch_limit,
-        fair_lane_limits, file_extension, is_suspected_network_outage, outage_backoff_secs,
-        process_resolved, retry_delay_secs, sanitize_pg_text, should_mark_no_peers,
-        should_release_as_outage,
+        BadPeerCache, FileEntry, MAX_PEERS_PER_HASH, ProcessOutcome, ResolvedMeta,
+        claim_batch_limit, fair_lane_limits, file_extension, is_suspected_network_outage,
+        outage_backoff_secs, process_resolved, retry_delay_secs, sanitize_pg_text,
+        should_mark_no_peers, should_release_as_outage,
     };
     use std::net::SocketAddr;
 
