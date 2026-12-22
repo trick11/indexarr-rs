@@ -28,9 +28,8 @@ jobs:
       revision: ${{ steps.candidate.outputs.revision }}
     if: github.repository == 'trick11/indexarr-rs' && github.ref == 'refs/heads/custom/local-category-filter'
     runs-on: ubuntu-latest
-    container: rust:1.97-bookworm
+    container: rust:1.100.1-bookworm
     env:
-      RUSTUP_TOOLCHAIN: 1.97.1
       INDEXARR_TEST_DB_URL: postgres://indexarr:indexarr-test-only@postgres/indexarr_test
     services:
       postgres:
@@ -101,7 +100,7 @@ jobs:
             ghcr.io/trick11/indexarr-custom:latest
             ghcr.io/trick11/indexarr-custom:sha-${{ needs.validate.outputs.revision }}
           build-args: |
-            INDEXARR_BUILD_REF=0.3.2-local-category-filter
+            INDEXARR_BUILD_REF=0.3.4-local-category-filter
             INDEXARR_BUILD_REVISION=${{ needs.validate.outputs.revision }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

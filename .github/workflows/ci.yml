@@ -13,12 +13,12 @@ permissions:
 
 jobs:
   rust:
-    runs-on: [self-hosted]
+    runs-on: [rust-unpriv]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.97
+          toolchain: 1.100.1
           components: rustfmt,clippy
       - run: cargo fmt --all -- --check
       - run: cargo check --workspace --all-targets --locked
@@ -27,7 +27,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   ui:
-    runs-on: [self-hosted]
+    runs-on: [rust-unpriv]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6

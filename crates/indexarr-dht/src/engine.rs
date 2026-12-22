@@ -102,7 +102,7 @@ impl DhtEngine {
         &self,
         info_hashes: &[String],
     ) -> dashmap::DashMap<String, Vec<SocketAddr>> {
-        use futures::stream::{FuturesUnordered, StreamExt as FuturesStreamExt};
+        use futures::stream::{self, StreamExt as FuturesStreamExt};
 
         let results = dashmap::DashMap::new();
         if self.instances.is_empty() || info_hashes.is_empty() {
@@ -110,9 +110,8 @@ impl DhtEngine {
         }
 
         let instance_count = self.instances.len();
-        type DiscoverFut =
-            std::pin::Pin<Box<dyn std::future::Future<Output = (String, Vec<SocketAddr>)> + Send>>;
-        let mut futs: FuturesUnordered<DiscoverFut> = FuturesUnordered::new();
+        let max_concurrent = (instance_count * 64).max(64);
+        let mut lookups = Vec::with_capacity(info_hashes.len());
 
         for (i, hash_hex) in info_hashes.iter().enumerate() {
             if self.cancel.is_cancelled() {
@@ -134,28 +133,38 @@ impl DhtEngine {
             let dht = self.instances[i % instance_count].clone();
             let hash_hex = hash_hex.clone();
 
-            futs.push(Box::pin(async move {
+            lookups.push(async move {
                 let mut stream = dht.get_peers(id, None);
                 let mut peers = Vec::new();
-                let timeout = tokio::time::sleep(std::time::Duration::from_secs(2));
-                tokio::pin!(timeout);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+                let quiescence = std::time::Duration::from_millis(400);
                 loop {
-                    tokio::select! {
-                        peer = tokio_stream::StreamExt::next(&mut stream) => match peer {
-                            Some(addr) => {
-                                peers.push(addr);
-                                if peers.len() >= 15 { break; }
+                    let wait_until = if peers.is_empty() {
+                        deadline
+                    } else {
+                        (tokio::time::Instant::now() + quiescence).min(deadline)
+                    };
+                    match tokio::time::timeout_at(
+                        wait_until,
+                        tokio_stream::StreamExt::next(&mut stream),
+                    )
+                    .await
+                    {
+                        Ok(Some(addr)) => {
+                            peers.push(addr);
+                            if peers.len() >= 8 {
+                                break;
                             }
-                            None => break,
-                        },
-                        () = &mut timeout => break,
+                        }
+                        Ok(None) | Err(_) => break,
                     }
                 }
                 (hash_hex, peers)
-            }));
+            });
         }
 
-        while let Some((hash, peers)) = futs.next().await {
+        let mut stream = stream::iter(lookups).buffer_unordered(max_concurrent);
+        while let Some((hash, peers)) = stream.next().await {
             if !peers.is_empty() {
                 results.insert(hash, peers);
             }

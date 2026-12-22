@@ -58,6 +58,18 @@ use tokio::{
 /// Default per-peer timeout for the entire metadata fetch.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default timeout for establishing the initial TCP connection to a peer.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Default timeout for the 68-byte BEP 3 BitTorrent handshake after TCP connect.
+const DEFAULT_BEP3_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// Default timeout for the BEP 10 extended handshake after BEP 3.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(2000);
+
+/// Number of BEP 9 `ut_metadata` piece requests kept in flight per peer.
+const METADATA_PIPELINE_DEPTH: u32 = 4;
+
 /// Maximum metadata size we'll accept from a peer. 8 MiB ≈ ~250k file
 /// torrents — well past any realistic value, guards against DoS.
 pub const MAX_METADATA_SIZE: u32 = 8 * 1024 * 1024;
@@ -105,6 +117,8 @@ pub enum ResolverError {
 /// Configuration for a single fetch attempt.
 #[derive(Debug, Clone, Copy)]
 pub struct FetchConfig {
+    pub connect_timeout: Duration,
+    pub handshake_timeout: Duration,
     pub timeout: Duration,
     pub max_metadata_size: u32,
 }
@@ -112,6 +126,8 @@ pub struct FetchConfig {
 impl Default for FetchConfig {
     fn default() -> Self {
         Self {
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             timeout: DEFAULT_TIMEOUT,
             max_metadata_size: MAX_METADATA_SIZE,
         }
@@ -132,6 +148,10 @@ pub struct FetchedMetadata {
     pub harvested_trackers: Vec<String>,
     /// Failures completed by other raced peers before this peer succeeded.
     pub prior_peer_failures: PeerFailureSummary,
+    /// Peer address that delivered the metadata.
+    pub winning_peer: Option<SocketAddr>,
+    /// Peer addresses that failed TCP connect or timed out before completion.
+    pub failed_peers: Vec<SocketAddr>,
 }
 
 /// Failure categories observed while racing peers for one info-hash.
@@ -156,6 +176,20 @@ impl PeerFailureSummary {
             _ => self.other += 1,
         }
     }
+
+    /// Accumulate counts from another failure summary into `self`.
+    pub fn merge(&mut self, other: Self) {
+        self.total = self.total.saturating_add(other.total);
+        self.connect = self.connect.saturating_add(other.connect);
+        self.no_bep10 = self.no_bep10.saturating_add(other.no_bep10);
+        self.timeout = self.timeout.saturating_add(other.timeout);
+        self.other = self.other.saturating_add(other.other);
+    }
+
+    /// Returns true when at least one attempted peer completed a TCP connection.
+    pub fn any_tcp_connected(&self) -> bool {
+        self.connect < self.total
+    }
 }
 
 /// Every candidate peer failed for an info-hash.
@@ -171,6 +205,7 @@ impl PeerFailureSummary {
 pub struct FetchPeersError {
     pub last: ResolverError,
     pub summary: PeerFailureSummary,
+    pub failed_peers: Vec<SocketAddr>,
 }
 
 /// Generate a fresh peer_id with the standard rtbit-style prefix.
@@ -185,7 +220,7 @@ pub fn random_peer_id() -> Id20 {
 /// inside [`fetch_from_peers`]. Bigger = faster first success but more
 /// concurrent TCP connections; this gets multiplied by the caller's own
 /// concurrency (e.g. resolver workers), so keep it modest.
-pub const DEFAULT_MAX_CONCURRENT_PEERS: usize = 8;
+pub const DEFAULT_MAX_CONCURRENT_PEERS: usize = 4;
 
 /// Fetch BEP 9 metadata by racing up to `max_concurrent` peers in parallel,
 /// returning the first one that succeeds.
@@ -216,6 +251,7 @@ pub async fn fetch_from_peers(
                 "no peers to try",
             )),
             summary: PeerFailureSummary::default(),
+            failed_peers: Vec::new(),
         });
     }
 
@@ -247,15 +283,21 @@ pub async fn fetch_from_peers(
 
     let mut summary = PeerFailureSummary::default();
     let mut last_err: Option<ResolverError> = None;
+    let mut failed_peers: Vec<SocketAddr> = Vec::new();
 
     while let Some((peer, result)) = in_flight.next().await {
         match result {
             Ok(mut meta) => {
                 meta.prior_peer_failures = summary;
+                meta.winning_peer = Some(peer);
+                meta.failed_peers = failed_peers;
                 return Ok(meta);
             }
             Err(e) => {
                 summary.record(&e);
+                if matches!(e, ResolverError::Connect(_) | ResolverError::Timeout(_)) {
+                    failed_peers.push(peer);
+                }
                 tracing::debug!(?peer, ?info_hash, error = %e, "BEP9 peer failed");
                 last_err = Some(e);
             }
@@ -280,6 +322,7 @@ pub async fn fetch_from_peers(
     Err(FetchPeersError {
         last: last_err.unwrap_or(ResolverError::UnexpectedEof),
         summary,
+        failed_peers,
     })
 }
 
@@ -294,7 +337,16 @@ pub async fn fetch_from_peer(
     peer_id: Id20,
     config: FetchConfig,
 ) -> Result<FetchedMetadata, ResolverError> {
-    let task = fetch_inner(info_hash, peer_addr, peer_id);
+    let connect_timeout = config.connect_timeout.min(config.timeout);
+    let handshake_timeout = config.handshake_timeout.min(config.timeout);
+    let task = fetch_inner(
+        info_hash,
+        peer_addr,
+        peer_id,
+        connect_timeout,
+        handshake_timeout,
+        config.timeout,
+    );
     match tokio::time::timeout(config.timeout, task).await {
         Ok(result) => {
             let mut metadata = result?;
@@ -331,45 +383,65 @@ async fn fetch_inner(
     info_hash: Id20,
     peer_addr: SocketAddr,
     peer_id: Id20,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    total_timeout: Duration,
 ) -> Result<FetchedMetadata, ResolverError> {
     let t0 = std::time::Instant::now();
-    let mut stream = TcpStream::connect(peer_addr)
-        .await
-        .map_err(ResolverError::Connect)?;
+    let mut stream =
+        match tokio::time::timeout(connect_timeout, TcpStream::connect(peer_addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => return Err(ResolverError::Connect(e)),
+            Err(_) => {
+                return Err(ResolverError::Connect(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("tcp connect timed out after {connect_timeout:?}"),
+                )));
+            }
+        };
     tracing::debug!(?peer_addr, ms = t0.elapsed().as_millis(), "TCP connected");
-
-    // ─── BitTorrent handshake (BEP 3) ────────────────────────────────────
-    let our_handshake = Handshake::new(info_hash, peer_id);
-    let mut hs_buf = [0u8; 68];
-    let n = our_handshake.serialize_unchecked_len(&mut hs_buf);
-    debug_assert_eq!(n, 68);
-    stream.write_all(&hs_buf).await?;
-
-    let mut their_hs_buf = [0u8; 68];
-    stream.read_exact(&mut their_hs_buf).await?;
-    let (their_hs, _) = Handshake::deserialize(&their_hs_buf)?;
-    if their_hs.info_hash != info_hash {
-        return Err(ResolverError::HandshakeMismatch);
-    }
-    if !their_hs.supports_extended() {
-        tracing::debug!(
-            ?peer_addr,
-            ms = t0.elapsed().as_millis(),
-            "peer rejected: no BEP10 extension bit"
-        );
-        return Err(ResolverError::ExtendedNotSupported);
-    }
-    tracing::debug!(?peer_addr, ms = t0.elapsed().as_millis(), "BT handshake ok");
 
     // PEX harvest accumulator (BEP 11) — populated as ut_pex messages arrive.
     let mut harvested_peers: Vec<SocketAddr> = Vec::new();
     // Tracker harvest accumulator (BEP 28) — populated as lt_tex messages arrive.
     let mut harvested_trackers: Vec<String> = Vec::new();
 
-    // ─── BEP 10 extended handshake ──────────────────────────────────────
-    send_extended_handshake(&mut stream).await?;
-    let (ut_metadata_id, total_size) =
-        recv_extended_handshake(&mut stream, &mut harvested_peers, &mut harvested_trackers).await?;
+    // ─── BEP 3 (1.2s) + BEP 10 (2.0s) handshakes ──────────────────────────
+    let bep3_timeout = handshake_timeout.min(DEFAULT_BEP3_HANDSHAKE_TIMEOUT);
+    tokio::time::timeout(bep3_timeout, async {
+        let our_handshake = Handshake::new(info_hash, peer_id);
+        let mut hs_buf = [0u8; 68];
+        let n = our_handshake.serialize_unchecked_len(&mut hs_buf);
+        debug_assert_eq!(n, 68);
+        stream.write_all(&hs_buf).await?;
+
+        let mut their_hs_buf = [0u8; 68];
+        stream.read_exact(&mut their_hs_buf).await?;
+        let (their_hs, _) = Handshake::deserialize(&their_hs_buf)?;
+        if their_hs.info_hash != info_hash {
+            return Err(ResolverError::HandshakeMismatch);
+        }
+        if !their_hs.supports_extended() {
+            tracing::debug!(
+                ?peer_addr,
+                ms = t0.elapsed().as_millis(),
+                "peer rejected: no BEP10 extension bit"
+            );
+            return Err(ResolverError::ExtendedNotSupported);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| ResolverError::Timeout(bep3_timeout))??;
+    tracing::debug!(?peer_addr, ms = t0.elapsed().as_millis(), "BT handshake ok");
+
+    let (ut_metadata_id, total_size) = tokio::time::timeout(handshake_timeout, async {
+        send_extended_handshake(&mut stream).await?;
+        recv_extended_handshake(&mut stream, &mut harvested_peers, &mut harvested_trackers).await
+    })
+    .await
+    .map_err(|_| ResolverError::Timeout(handshake_timeout))??;
+
     if total_size == 0 {
         return Err(ResolverError::EmptyMetadata);
     }
@@ -384,29 +456,56 @@ async fn fetch_inner(
         "ext handshake ok"
     );
 
-    // ─── BEP 9 piece loop ──────────────────────────────────────────────
+    // ─── Pipelined BEP 9 piece loop ──────────────────────────────────────
+    let piece_idle_timeout = if total_timeout <= Duration::from_secs(3) {
+        handshake_timeout
+    } else {
+        handshake_timeout
+            .max(Duration::from_secs(3))
+            .min(total_timeout)
+    };
     let total_pieces = total_size.div_ceil(METADATA_PIECE_SIZE);
     let mut metadata = vec![0u8; total_size as usize];
     let peer_ids = PeerExtendedMessageIds {
         ut_metadata: Some(ut_metadata_id),
         ..Default::default()
     };
+    let mut next_to_request = 0u32;
+    let mut in_flight = 0u32;
+    let mut received_count = 0u32;
+    let mut received = vec![false; total_pieces as usize];
 
-    for piece in 0..total_pieces {
-        send_metadata_request(&mut stream, piece, peer_ids).await?;
-        let chunk = recv_metadata_data(
-            &mut stream,
-            piece,
-            &mut harvested_peers,
-            &mut harvested_trackers,
-        )
-        .await?;
-        let offset = (piece as usize) * METADATA_PIECE_SIZE as usize;
-        let end = offset + chunk.len();
-        if end > metadata.len() {
-            return Err(ResolverError::MetadataTooLarge(end as u32));
+    while received_count < total_pieces {
+        while next_to_request < total_pieces && in_flight < METADATA_PIPELINE_DEPTH {
+            send_metadata_request(&mut stream, next_to_request, peer_ids).await?;
+            next_to_request += 1;
+            in_flight += 1;
         }
-        metadata[offset..end].copy_from_slice(&chunk);
+        let (piece, chunk) = tokio::time::timeout(
+            piece_idle_timeout,
+            recv_metadata_piece(&mut stream, &mut harvested_peers, &mut harvested_trackers),
+        )
+        .await
+        .map_err(|_| ResolverError::Timeout(piece_idle_timeout))??;
+
+        if piece >= total_pieces || received[piece as usize] {
+            return Err(ResolverError::PieceOutOfOrder {
+                expected: received_count,
+                received: piece,
+            });
+        }
+        let offset = (piece as usize) * METADATA_PIECE_SIZE as usize;
+        let expected_len = (METADATA_PIECE_SIZE as usize).min(metadata.len() - offset);
+        if chunk.len() != expected_len {
+            return Err(ResolverError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected metadata piece length",
+            )));
+        }
+        metadata[offset..offset + expected_len].copy_from_slice(&chunk);
+        received[piece as usize] = true;
+        received_count += 1;
+        in_flight -= 1;
         tracing::trace!(piece, len = chunk.len(), "ut_metadata piece ok");
     }
 
@@ -431,6 +530,8 @@ async fn fetch_inner(
         harvested_peers,
         harvested_trackers,
         prior_peer_failures: PeerFailureSummary::default(),
+        winning_peer: None,
+        failed_peers: Vec::new(),
     })
 }
 
@@ -511,26 +612,20 @@ async fn send_metadata_request(
     Ok(())
 }
 
-async fn recv_metadata_data(
+async fn recv_metadata_piece(
     stream: &mut TcpStream,
-    expected_piece: u32,
     harvested_peers: &mut Vec<SocketAddr>,
     harvested_trackers: &mut Vec<String>,
-) -> Result<Vec<u8>, ResolverError> {
+) -> Result<(u32, Vec<u8>), ResolverError> {
     loop {
         let frame = read_frame(stream).await?;
         let (msg, _) = Message::deserialize(&frame, &[])?;
         match msg {
             Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Data(d))) => {
-                if d.piece() != expected_piece {
-                    return Err(ResolverError::PieceOutOfOrder {
-                        expected: expected_piece,
-                        received: d.piece(),
-                    });
-                }
+                let piece = d.piece();
                 let mut out = vec![0u8; d.len()];
                 d.copy_to_slice(&mut out);
-                return Ok(out);
+                return Ok((piece, out));
             }
             Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Reject(p))) => {
                 return Err(ResolverError::PieceRejected(p));
@@ -631,5 +726,27 @@ mod failure_summary_tests {
                 other: 1,
             }
         );
+    }
+
+    #[test]
+    fn failure_summary_merge_and_tcp_reachability_work() {
+        let mut combined = PeerFailureSummary {
+            total: 3,
+            connect: 3,
+            ..Default::default()
+        };
+        assert!(!combined.any_tcp_connected());
+        assert!(!PeerFailureSummary::default().any_tcp_connected());
+
+        combined.merge(PeerFailureSummary {
+            total: 2,
+            connect: 1,
+            timeout: 1,
+            ..Default::default()
+        });
+        assert_eq!(combined.total, 5);
+        assert_eq!(combined.connect, 4);
+        assert_eq!(combined.timeout, 1);
+        assert!(combined.any_tcp_connected());
     }
 }

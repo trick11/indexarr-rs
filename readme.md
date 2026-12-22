@@ -62,7 +62,7 @@ docker build -t indexarr:local .
 
 ### Prerequisites
 
-- Rust 1.97 or newer (the repository pins the toolchain in `rust-toolchain.toml`)
+- Rust 1.100 or newer (the repository pins the toolchain in `rust-toolchain.toml`)
 - PostgreSQL 17
 - Node.js 22 and npm for the Vue frontend
 
@@ -138,7 +138,8 @@ Common settings include:
 | `INDEXARR_WORKERS` | `http_server,dht_crawler,resolver,announcer,sync` | Workers started by default |
 | `INDEXARR_DHT_INSTANCES` | `4` | Number of DHT instances |
 | `INDEXARR_DHT_BASE_PORT` | `6881` | First DHT port; additional ports are allocated from it |
-| `INDEXARR_RESOLVE_WORKERS` | `20` | Concurrent metadata resolvers |
+| `INDEXARR_RESOLVE_WORKERS` | `128` | Concurrent metadata resolvers |
+| `INDEXARR_RESOLVE_TIMEOUT` | `8` | Per-peer BEP 9 metadata fetch timeout (seconds) |
 | `INDEXARR_ANNOUNCER_ENABLED` | `true` | Enable tracker announcing |
 | `INDEXARR_SYNC_ENABLED` | `true` | Enable P2P synchronization |
 | `INDEXARR_SYNC_PEERS` | `["https://bootstrap.indexarr.net"]` | Bootstrap and sync peers (JSON list) |
@@ -207,7 +208,7 @@ starts; no separate migration command is required.
   Windows install, put the machine behind a VPN and edit `INDEXARR_WORKERS` in the
   `.env` beside `indexarr.exe`, then restart the `Indexarr` service.
 - CI workflows live under [`.github/workflows/`](.github/workflows/).
-- Version-specific changes are documented in [`RELEASE_NOTES_v0.3.2.md`](RELEASE_NOTES_v0.3.2.md) and the earlier release notes.
+- Version-specific changes are documented in [`RELEASE_NOTES_v0.3.4.md`](RELEASE_NOTES_v0.3.4.md) and the earlier release notes.
 
 For architecture and synchronization details, see [`CLAUDE.md`](CLAUDE.md),
 [`SYNC_NETWORKING.md`](SYNC_NETWORKING.md), and [`bep-uplift.md`](bep-uplift.md).
