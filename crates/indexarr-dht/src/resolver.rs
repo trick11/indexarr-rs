@@ -251,11 +251,32 @@ impl MetadataResolver {
         let claim_limit = claim_batch_limit(self.workers);
         let producer_handle = tokio::spawn(async move {
             let mut consecutive_outages = 0u32;
+            let mut claim_window = Instant::now();
+            let mut claim_count = 0;
+            let mut claim_total = Duration::ZERO;
+            let mut claim_max = Duration::ZERO;
             loop {
                 if producer_cancel.is_cancelled() {
                     break;
                 }
+                let claim_started = Instant::now();
                 let batch = claim_unresolved_batch(&producer_pool, claim_limit).await;
+                let claim_elapsed = claim_started.elapsed();
+                claim_count += 1;
+                claim_total += claim_elapsed;
+                claim_max = claim_max.max(claim_elapsed);
+                if claim_window.elapsed() >= Duration::from_secs(30) {
+                    tracing::info!(
+                        claims = claim_count,
+                        mean_ms = (claim_total / claim_count).as_millis() as u64,
+                        max_ms = claim_max.as_millis() as u64,
+                        "resolver claim latency"
+                    );
+                    claim_window = Instant::now();
+                    claim_count = 0;
+                    claim_total = Duration::ZERO;
+                    claim_max = Duration::ZERO;
+                }
                 if batch.is_empty() {
                     tokio::select! {
                         () = producer_cancel.cancelled() => break,
@@ -530,8 +551,9 @@ impl MetadataResolver {
 /// Claim a fair batch of resolver work across live BEP 51, priority upload, and retry lanes.
 async fn claim_unresolved_batch(pool: &PgPool, limit: usize) -> Vec<ResolveJob> {
     let (bep51_limit, upload_limit, general_limit) = fair_lane_limits(limit);
-    sqlx::query(
-            "WITH \
+    // Expose the claim bound to generic plans so the update uses key lookups.
+    let query = format!(
+        "WITH \
              new_bep51 AS ( \
                SELECT info_hash FROM torrents \
                WHERE resolved_at IS NULL AND no_peers IS NOT TRUE AND source = 'bep51' \
@@ -582,13 +604,14 @@ async fn claim_unresolved_batch(pool: &PgPool, limit: usize) -> Vec<ResolveJob> 
                UPDATE torrents t \
                SET resolve_attempts = t.resolve_attempts + 1, \
                    retry_after = NOW() + INTERVAL '10 minutes' \
-               FROM (SELECT info_hash, lane, lane_row FROM ranked ORDER BY info_hash ASC) r \
+               FROM (SELECT info_hash, lane, lane_row FROM ranked ORDER BY info_hash ASC LIMIT {limit}) r \
                WHERE t.info_hash = r.info_hash \
                RETURNING t.info_hash, t.source, t.resolve_attempts, r.lane, r.lane_row \
              ) \
              SELECT info_hash, source, resolve_attempts \
              FROM claimed ORDER BY lane_row, lane LIMIT $4",
-        )
+    );
+    sqlx::query(&query)
         .bind(bep51_limit as i64)
         .bind(upload_limit as i64)
         .bind(general_limit as i64)
