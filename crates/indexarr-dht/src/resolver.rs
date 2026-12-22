@@ -611,7 +611,8 @@ async fn claim_unresolved_batch(pool: &PgPool, limit: usize) -> Vec<ResolveJob> 
              SELECT info_hash, source, resolve_attempts \
              FROM claimed ORDER BY lane_row, lane LIMIT $4",
     );
-    sqlx::query(&query)
+    // The only interpolated value is the bounded integer batch size.
+    sqlx::query(sqlx::AssertSqlSafe(query))
         .bind(bep51_limit as i64)
         .bind(upload_limit as i64)
         .bind(general_limit as i64)
